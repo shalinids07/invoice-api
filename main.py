@@ -2,8 +2,23 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dateutil import parser
+from google import genai
+import json
+import os
 import re
 
+# -----------------------------
+# Gemini Configuration
+# -----------------------------
+API_KEY = os.getenv("GEMINI_API_KEY")
+
+client = None
+if API_KEY:
+    client = genai.Client(api_key=API_KEY)
+
+# -----------------------------
+# FastAPI
+# -----------------------------
 app = FastAPI()
 
 app.add_middleware(
@@ -14,129 +29,107 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# -----------------------------
+# Request Model
+# -----------------------------
 class InvoiceRequest(BaseModel):
     invoice_text: str
 
 
+# -----------------------------
+# Helper Functions
+# -----------------------------
 def search_patterns(patterns, text):
-    for p in patterns:
-        m = re.search(p, text, re.IGNORECASE | re.MULTILINE)
+    for pattern in patterns:
+        m = re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
         if m:
             return m.group(1).strip()
     return None
 
 
 def extract_money(text):
-    m = re.search(r'(?:₹|Rs\.?|INR)?\s*([\d,]+(?:\.\d+)?)', text, re.I)
+    m = re.search(r"(?:₹|Rs\.?|INR|USD|\$|EUR|GBP)?\s*([\d,]+(?:\.\d+)?)", text)
+
     if not m:
         return None
+
     try:
-        value = float(m.group(1).replace(",", ""))
-        if value.is_integer():
-            return int(value)
-        return value
+        val = float(m.group(1).replace(",", ""))
+
+        if val.is_integer():
+            return int(val)
+
+        return round(val, 2)
+
     except:
         return None
 
 
-@app.post("/extract")
-def extract(req: InvoiceRequest):
+def normalize_date(date_string):
 
-    text = req.invoice_text
+    if not date_string:
+        return None
 
-    # ---------------- Invoice Number ----------------
+    try:
+        return parser.parse(date_string, dayfirst=True).strftime("%Y-%m-%d")
+    except:
+        return None
 
-    invoice_no = search_patterns([
-        r'Invoice\s*Number\s*[:#-]?\s*([A-Za-z0-9/-]+)',
-        r'Invoice\s*No\.?\s*[:#-]?\s*([A-Za-z0-9/-]+)',
-        r'Invoice\s*#\s*([A-Za-z0-9/-]+)',
-        r'Inv\s*No\.?\s*[:#-]?\s*([A-Za-z0-9/-]+)',
-        r'Bill\s*No\.?\s*[:#-]?\s*([A-Za-z0-9/-]+)',
-        r'Reference\s*No\.?\s*[:#-]?\s*([A-Za-z0-9/-]+)',
-    ], text)
 
-    # fallback
-    if invoice_no is None:
-        m = re.search(r'\b[A-Z]{1,5}-\d{2,}\b', text)
-        if m:
-            invoice_no = m.group()
+def regex_extract(text):
 
-    # ---------------- Date ----------------
-
+    invoice_no = None
     date = None
-
-    date_str = search_patterns([
-        r'Invoice\s*Date\s*[:\-]\s*(.+)',
-        r'Date\s*[:\-]\s*(.+)',
-        r'Bill\s*Date\s*[:\-]\s*(.+)',
-        r'Dated\s*[:\-]\s*(.+)',
-    ], text)
-
-    if date_str:
-        date_str = date_str.splitlines()[0]
-        try:
-            date = parser.parse(date_str, dayfirst=True).strftime("%Y-%m-%d")
-        except:
-            pass
-
-    if date is None:
-        m = re.search(r'\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b', text)
-        if m:
-            try:
-                date = parser.parse(m.group(), dayfirst=True).strftime("%Y-%m-%d")
-            except:
-                pass
-
-    # ---------------- Vendor ----------------
-
-    vendor = search_patterns([
-        r'Vendor\s*[:\-]\s*(.+)',
-        r'Supplier\s*[:\-]\s*(.+)',
-        r'Seller\s*[:\-]\s*(.+)',
-        r'From\s*[:\-]\s*(.+)',
-        r'Company\s*[:\-]\s*(.+)',
-    ], text)
-
-    if vendor:
-        vendor = vendor.splitlines()[0].strip()
-
-    # ---------------- Amounts ----------------
-
+    vendor = None
     amount = None
     tax = None
     total = None
 
+    invoice_no = search_patterns([
+        r'Invoice\s*No\.?\s*[:#-]?\s*([A-Za-z0-9/-]+)',
+        r'Invoice\s*Number\s*[:#-]?\s*([A-Za-z0-9/-]+)',
+        r'Ref(?:erence)?\s*[:#-]?\s*([A-Za-z0-9/-]+)',
+        r'Bill\s*No\.?\s*[:#-]?\s*([A-Za-z0-9/-]+)',
+    ], text)
+
+    date = normalize_date(
+        search_patterns([
+            r'Invoice\s*Date\s*[:\-]\s*(.+)',
+            r'Date\s*[:\-]\s*(.+)',
+            r'Issued\s*[:\-]\s*(.+)',
+            r'Dated\s*[:\-]\s*(.+)',
+        ], text)
+    )
+
+    vendor = search_patterns([
+        r'Vendor\s*[:\-]\s*(.+)',
+        r'Supplier\s*[:\-]\s*(.+)',
+        r'Company\s*[:\-]\s*(.+)',
+        r'Seller\s*[:\-]\s*(.+)',
+    ], text)
+
     lines = text.splitlines()
 
     for line in lines:
-
-        l = line.lower()
 
         value = extract_money(line)
 
         if value is None:
             continue
 
-        # subtotal / taxable amount
+        l = line.lower()
 
         if any(k in l for k in [
             "subtotal",
-            "sub total",
             "taxable value",
+            "assessable value",
             "basic amount",
             "amount before tax",
-            "net amount",
-            "assessable value",
-            "value before tax",
-            "taxable",
             "basic value"
         ]):
             amount = value
-            continue
 
-        # tax
-
-        if any(k in l for k in [
+        elif any(k in l for k in [
             "gst",
             "cgst",
             "sgst",
@@ -144,56 +137,27 @@ def extract(req: InvoiceRequest):
             "vat",
             "tax"
         ]):
+
             if tax is None:
                 tax = value
             else:
                 tax += value
-            continue
 
-        # grand total
-
-        if any(k in l for k in [
+        elif any(k in l for k in [
             "grand total",
+            "total due",
             "invoice total",
+            "invoice value",
             "amount due",
-            "total amount",
-            "gross amount",
-            "invoice value"
+            "total"
         ]):
             total = value
-            continue
 
-        # plain TOTAL
-        if re.match(r'^\s*total\b', l):
-            total = value
-
-    # fallback 1
     if amount is None and total is not None and tax is not None:
-        amount = total - tax
+        amount = round(total - tax, 2)
 
-    # fallback 2
     if tax is None and total is not None and amount is not None:
-        tax = total - amount
-
-    # fallback 3
-    if amount is None:
-        candidates = []
-        for line in lines:
-            v = extract_money(line)
-            if v is not None:
-                candidates.append(v)
-
-        if len(candidates) >= 2:
-            candidates = sorted(candidates)
-            amount = candidates[-2]
-
-    if isinstance(amount, float):
-        amount = round(amount, 2)
-
-    if isinstance(tax, float):
-        tax = round(tax, 2)
-
-    # ---------------- Currency ----------------
+        tax = round(total - amount, 2)
 
     upper = text.upper()
 
@@ -212,5 +176,128 @@ def extract(req: InvoiceRequest):
         "vendor": vendor,
         "amount": amount,
         "tax": tax,
-        "currency": currency
+        "currency": currency,
     }
+# -----------------------------
+# Gemini Extraction
+# -----------------------------
+
+def gemini_extract(text):
+
+    if client is None:
+        return None
+
+    prompt = f"""
+You are an invoice information extraction engine.
+
+Extract these fields from the invoice.
+
+Return ONLY valid JSON.
+
+{{
+    "invoice_no": string or null,
+    "date": "YYYY-MM-DD" or null,
+    "vendor": string or null,
+    "amount": number or null,
+    "tax": number or null,
+    "currency": string or null
+}}
+
+IMPORTANT
+
+- amount = subtotal BEFORE tax.
+- tax = tax amount only.
+- total is NOT amount.
+- If a field is missing return null.
+- Convert date into YYYY-MM-DD.
+- Return ONLY JSON.
+
+Invoice:
+
+{text}
+"""
+
+    try:
+
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+
+        result = response.text.strip()
+
+        # remove markdown if present
+        result = result.replace("```json", "")
+        result = result.replace("```", "").strip()
+
+        data = json.loads(result)
+
+        return data
+
+    except Exception:
+        return None
+
+
+# -----------------------------
+# Validation
+# -----------------------------
+
+def validate(data):
+
+    if data is None:
+        return None
+
+    output = {}
+
+    output["invoice_no"] = data.get("invoice_no")
+
+    output["vendor"] = data.get("vendor")
+
+    output["currency"] = data.get("currency") or "INR"
+
+    # date
+    try:
+        output["date"] = normalize_date(data.get("date"))
+    except:
+        output["date"] = None
+
+    # amount
+    try:
+        if data.get("amount") is not None:
+            output["amount"] = round(float(data["amount"]), 2)
+        else:
+            output["amount"] = None
+    except:
+        output["amount"] = None
+
+    # tax
+    try:
+        if data.get("tax") is not None:
+            output["tax"] = round(float(data["tax"]), 2)
+        else:
+            output["tax"] = None
+    except:
+        output["tax"] = None
+
+    return output
+
+
+# -----------------------------
+# API
+# -----------------------------
+
+@app.post("/extract")
+def extract(req: InvoiceRequest):
+
+    text = req.invoice_text
+
+    # Try Gemini first
+    gemini_result = gemini_extract(text)
+
+    validated = validate(gemini_result)
+
+    if validated is not None:
+        return validated
+
+    # Fallback to regex
+    return regex_extract(text)
