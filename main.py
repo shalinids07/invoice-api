@@ -14,33 +14,27 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
 class InvoiceRequest(BaseModel):
     invoice_text: str
 
 
 def search_patterns(patterns, text):
-    """Try multiple regex patterns and return the first match."""
-    for pattern in patterns:
-        match = re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
-        if match:
-            return match.group(1).strip()
+    for p in patterns:
+        m = re.search(p, text, re.IGNORECASE | re.MULTILINE)
+        if m:
+            return m.group(1).strip()
     return None
 
 
-def parse_amount(value):
-    if not value:
+def extract_money(text):
+    m = re.search(r'(?:₹|Rs\.?|INR)?\s*([\d,]+(?:\.\d+)?)', text, re.I)
+    if not m:
         return None
-
-    value = value.replace(",", "")
-    value = value.replace("₹", "")
-    value = value.replace("Rs.", "")
-    value = value.replace("Rs", "")
-    value = value.replace("INR", "")
-    value = value.strip()
-
     try:
-        return float(value)
+        value = float(m.group(1).replace(",", ""))
+        if value.is_integer():
+            return int(value)
+        return value
     except:
         return None
 
@@ -50,90 +44,164 @@ def extract(req: InvoiceRequest):
 
     text = req.invoice_text
 
-    # -------------------------------
-    # Invoice Number
-    # -------------------------------
+    # ---------------- Invoice Number ----------------
 
     invoice_no = search_patterns([
-        r"Invoice\s*No\.?\s*[:#-]?\s*([A-Za-z0-9\/\-]+)",
-        r"Invoice\s*Number\s*[:#-]?\s*([A-Za-z0-9\/\-]+)",
-        r"Invoice\s*#\s*([A-Za-z0-9\/\-]+)",
-        r"Inv\s*No\.?\s*[:#-]?\s*([A-Za-z0-9\/\-]+)",
-        r"Bill\s*No\.?\s*[:#-]?\s*([A-Za-z0-9\/\-]+)",
-        r"Reference\s*No\.?\s*[:#-]?\s*([A-Za-z0-9\/\-]+)"
+        r'Invoice\s*Number\s*[:#-]?\s*([A-Za-z0-9/-]+)',
+        r'Invoice\s*No\.?\s*[:#-]?\s*([A-Za-z0-9/-]+)',
+        r'Invoice\s*#\s*([A-Za-z0-9/-]+)',
+        r'Inv\s*No\.?\s*[:#-]?\s*([A-Za-z0-9/-]+)',
+        r'Bill\s*No\.?\s*[:#-]?\s*([A-Za-z0-9/-]+)',
+        r'Reference\s*No\.?\s*[:#-]?\s*([A-Za-z0-9/-]+)',
     ], text)
 
-    # -------------------------------
-    # Vendor
-    # -------------------------------
+    # fallback
+    if invoice_no is None:
+        m = re.search(r'\b[A-Z]{1,5}-\d{2,}\b', text)
+        if m:
+            invoice_no = m.group()
 
-    vendor = search_patterns([
-        r"Vendor\s*[:\-]\s*(.+)",
-        r"Supplier\s*[:\-]\s*(.+)",
-        r"Seller\s*[:\-]\s*(.+)",
-        r"From\s*[:\-]\s*(.+)"
-    ], text)
-
-    if vendor:
-        vendor = vendor.split("\n")[0].strip()
-
-    # -------------------------------
-    # Date
-    # -------------------------------
-
-    date_str = search_patterns([
-        r"Invoice\s*Date\s*[:\-]\s*(.+)",
-        r"Date\s*[:\-]\s*(.+)",
-        r"Bill\s*Date\s*[:\-]\s*(.+)"
-    ], text)
+    # ---------------- Date ----------------
 
     date = None
 
-    if date_str:
-        date_str = date_str.split("\n")[0].strip()
+    date_str = search_patterns([
+        r'Invoice\s*Date\s*[:\-]\s*(.+)',
+        r'Date\s*[:\-]\s*(.+)',
+        r'Bill\s*Date\s*[:\-]\s*(.+)',
+        r'Dated\s*[:\-]\s*(.+)',
+    ], text)
 
+    if date_str:
+        date_str = date_str.splitlines()[0]
         try:
             date = parser.parse(date_str, dayfirst=True).strftime("%Y-%m-%d")
         except:
             pass
 
-    # -------------------------------
-    # Amount (Subtotal)
-    # -------------------------------
+    if date is None:
+        m = re.search(r'\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b', text)
+        if m:
+            try:
+                date = parser.parse(m.group(), dayfirst=True).strftime("%Y-%m-%d")
+            except:
+                pass
 
-    amount = search_patterns([
-        r"Subtotal\s*[:\-]?\s*(?:Rs\.?|INR|₹)?\s*([\d,]+\.\d{2})",
-        r"Sub\s*Total\s*[:\-]?\s*(?:Rs\.?|INR|₹)?\s*([\d,]+\.\d{2})",
-        r"Amount\s*Before\s*Tax\s*[:\-]?\s*(?:Rs\.?|INR|₹)?\s*([\d,]+\.\d{2})",
-        r"Net\s*Amount\s*[:\-]?\s*(?:Rs\.?|INR|₹)?\s*([\d,]+\.\d{2})"
+    # ---------------- Vendor ----------------
+
+    vendor = search_patterns([
+        r'Vendor\s*[:\-]\s*(.+)',
+        r'Supplier\s*[:\-]\s*(.+)',
+        r'Seller\s*[:\-]\s*(.+)',
+        r'From\s*[:\-]\s*(.+)',
+        r'Company\s*[:\-]\s*(.+)',
     ], text)
 
-    amount = parse_amount(amount)
+    if vendor:
+        vendor = vendor.splitlines()[0].strip()
 
-    # -------------------------------
-    # Tax
-    # -------------------------------
+    # ---------------- Amounts ----------------
 
-    tax = search_patterns([
-        r"GST.*?(?:Rs\.?|INR|₹)?\s*([\d,]+\.\d{2})",
-        r"CGST.*?(?:Rs\.?|INR|₹)?\s*([\d,]+\.\d{2})",
-        r"SGST.*?(?:Rs\.?|INR|₹)?\s*([\d,]+\.\d{2})",
-        r"IGST.*?(?:Rs\.?|INR|₹)?\s*([\d,]+\.\d{2})",
-        r"VAT.*?(?:Rs\.?|INR|₹)?\s*([\d,]+\.\d{2})",
-        r"Tax\s*[:\-]?\s*(?:Rs\.?|INR|₹)?\s*([\d,]+\.\d{2})"
-    ], text)
+    amount = None
+    tax = None
+    total = None
 
-    tax = parse_amount(tax)
+    lines = text.splitlines()
 
-    # -------------------------------
-    # Currency
-    # -------------------------------
+    for line in lines:
 
-    if "USD" in text.upper() or "$" in text:
+        l = line.lower()
+
+        value = extract_money(line)
+
+        if value is None:
+            continue
+
+        # subtotal / taxable amount
+
+        if any(k in l for k in [
+            "subtotal",
+            "sub total",
+            "taxable value",
+            "basic amount",
+            "amount before tax",
+            "net amount",
+            "assessable value",
+            "value before tax",
+            "taxable",
+            "basic value"
+        ]):
+            amount = value
+            continue
+
+        # tax
+
+        if any(k in l for k in [
+            "gst",
+            "cgst",
+            "sgst",
+            "igst",
+            "vat",
+            "tax"
+        ]):
+            if tax is None:
+                tax = value
+            else:
+                tax += value
+            continue
+
+        # grand total
+
+        if any(k in l for k in [
+            "grand total",
+            "invoice total",
+            "amount due",
+            "total amount",
+            "gross amount",
+            "invoice value"
+        ]):
+            total = value
+            continue
+
+        # plain TOTAL
+        if re.match(r'^\s*total\b', l):
+            total = value
+
+    # fallback 1
+    if amount is None and total is not None and tax is not None:
+        amount = total - tax
+
+    # fallback 2
+    if tax is None and total is not None and amount is not None:
+        tax = total - amount
+
+    # fallback 3
+    if amount is None:
+        candidates = []
+        for line in lines:
+            v = extract_money(line)
+            if v is not None:
+                candidates.append(v)
+
+        if len(candidates) >= 2:
+            candidates = sorted(candidates)
+            amount = candidates[-2]
+
+    if isinstance(amount, float):
+        amount = round(amount, 2)
+
+    if isinstance(tax, float):
+        tax = round(tax, 2)
+
+    # ---------------- Currency ----------------
+
+    upper = text.upper()
+
+    if "USD" in upper or "$" in text:
         currency = "USD"
-    elif "EUR" in text.upper() or "€" in text:
+    elif "EUR" in upper or "€" in text:
         currency = "EUR"
-    elif "GBP" in text.upper() or "£" in text:
+    elif "GBP" in upper or "£" in text:
         currency = "GBP"
     else:
         currency = "INR"
