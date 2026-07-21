@@ -285,3 +285,97 @@ def regex_extract(text):
         "currency": currency
 
     }
+# -----------------------------
+# Gemini Extraction
+# -----------------------------
+
+def gemini_extract(text):
+
+    if client is None:
+        return None
+
+    prompt = f"""
+Extract the following fields from the invoice.
+
+Return ONLY valid JSON.
+
+{{
+    "invoice_no": string or null,
+    "date": "YYYY-MM-DD" or null,
+    "vendor": string or null,
+    "amount": number or null,
+    "tax": number or null,
+    "currency": string or null
+}}
+
+Rules:
+- amount = subtotal before tax.
+- tax = tax only.
+- Convert date to YYYY-MM-DD.
+- Return only JSON.
+
+Invoice:
+
+{text}
+"""
+
+    try:
+
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt
+        )
+
+        txt = response.text.strip()
+
+        txt = txt.replace("```json", "")
+        txt = txt.replace("```", "").strip()
+
+        return json.loads(txt)
+
+    except Exception as e:
+        print("Gemini Error:", e)
+        return None
+
+
+# -----------------------------
+# Validate
+# -----------------------------
+
+def validate(data):
+
+    if data is None:
+        return None
+
+    return {
+
+        "invoice_no": data.get("invoice_no"),
+
+        "date": normalize_date(data.get("date")),
+
+        "vendor": data.get("vendor"),
+
+        "amount": data.get("amount"),
+
+        "tax": data.get("tax"),
+
+        "currency": data.get("currency") or "INR"
+
+    }
+
+
+# -----------------------------
+# API
+# -----------------------------
+
+@app.post("/extract")
+def extract(req: InvoiceRequest):
+
+    text = req.invoice_text
+
+    result = validate(gemini_extract(text))
+
+    if result:
+        return result
+
+    return regex_extract(text)
